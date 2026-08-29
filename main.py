@@ -104,6 +104,13 @@ def main():
     # 4. Set global application window icon for taskbar and dialogs
     from app.tray import create_app_icon
     qapp.setWindowIcon(create_app_icon(connected=True))
+
+    # 5. Self-heal autostart: migrate degraded registry autostart to an elevated task
+    try:
+        from settings.autostart import ensure_elevated_autostart
+        ensure_elevated_autostart()
+    except Exception as e:
+        logger.warning("Autostart self-heal failed: %s", e)
     
     # 5. Ensure app keeps running in the system tray when windows are closed
     qapp.setQuitOnLastWindowClosed(False)

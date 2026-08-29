@@ -1058,7 +1058,8 @@ class SettingsDialog(QDialog):
         # Update autostart
         auto_enabled = self.autostart_row.isChecked()
         cfg.start_with_windows = auto_enabled
-        set_autostart_enabled(auto_enabled)
+        if not set_autostart_enabled(auto_enabled):
+            self.autostart_row.setChecked(False)
 
         # Update local storage
         cfg.save_local_copy = self.local_toggle.isChecked()
