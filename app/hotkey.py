@@ -184,6 +184,7 @@ class GlobalHotkeyManager:
         self._c_proc = None  # Hold reference to prevent garbage collection
         self._is_running = False
         self._last_trigger_time = 0.0
+        self._ready_event = threading.Event()
 
         self._target_mods = 0
         self._target_vk = 0x2C
@@ -194,10 +195,13 @@ class GlobalHotkeyManager:
 
         self.stop()
         self._is_running = True
+        self._ready_event.clear()
         self._target_mods, self._target_vk = parse_hotkey(self.hotkey_str)
 
         self._thread = threading.Thread(target=self._hook_worker, daemon=True)
         self._thread.start()
+        # Wait for hook thread to register its thread ID before returning
+        self._ready_event.wait(timeout=2.0)
         logger.info("Global hotkey listener started for %s (mods=0x%X, vk=0x%X)", self.hotkey_str, self._target_mods, self._target_vk)
 
     def _hook_proc(self, nCode: int, wParam: int, lParam: int) -> int:
@@ -241,9 +245,11 @@ class GlobalHotkeyManager:
         self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._c_proc, None, 0)
         if not self._hook_handle:
             logger.error("Failed to install SetWindowsHookExW! Error: %d", kernel32.GetLastError())
+            self._ready_event.set()
             return
 
         logger.debug("SetWindowsHookExW installed successfully (handle=%s)", self._hook_handle)
+        self._ready_event.set()
 
         msg = wintypes.MSG()
         while self._is_running:

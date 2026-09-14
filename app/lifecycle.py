@@ -21,6 +21,45 @@ from ui.settings_dialog import SettingsDialog
 
 logger = logging.getLogger(__name__)
 
+# Win32 power broadcast constants
+WM_POWERBROADCAST = 0x0218
+PBT_APMRESUMEAUTOMATIC = 0x0012
+
+
+class PowerResumeFilter(QObject):
+    """Detects OS wake-from-sleep via native Win32 WM_POWERBROADCAST messages."""
+    resumed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hwnd = None
+        self._registered = False
+
+    def install(self, qapp: QApplication) -> None:
+        """Install native event filter on the QApplication."""
+        try:
+            from PyQt6.QtCore import QAbstractNativeEventFilter
+
+            class _WinFilter(QAbstractNativeEventFilter):
+                def __init__(self, signal):
+                    super().__init__()
+                    self._signal = signal
+
+                def nativeEventFilter(self, eventType, message):
+                    if eventType == b"windows_generic_MSG":
+                        import ctypes
+                        msg = ctypes.wintypes.MSG.from_address(int(message))
+                        if msg.message == WM_POWERBROADCAST and msg.wParam == PBT_APMRESUMEAUTOMATIC:
+                            self._signal.emit()
+                    return False, 0
+
+            self._filter = _WinFilter(self.resumed)
+            qapp.installNativeEventFilter(self._filter)
+            self._registered = True
+            logger.info("Power resume event filter installed.")
+        except Exception as e:
+            logger.warning("Could not install power resume filter: %s", e)
+
 
 class UploadWorker(QObject):
     finished = pyqtSignal(UploadResult)
@@ -61,7 +100,12 @@ class AppLifecycle(QObject):
         self._settings_dialog: Optional[SettingsDialog] = None
         self._current_sniper: Optional[ScreenSniperOverlay] = None
 
-        # 5. Wire signals
+        # 5. Power resume detection (re-register hotkey hook after OS sleep/wake)
+        self._power_filter = PowerResumeFilter(self)
+        self._power_filter.resumed.connect(self._on_power_resume)
+        self._power_filter.install(qapp)
+
+        # 6. Wire signals
         self._connect_signals()
 
     def _connect_signals(self):
@@ -117,7 +161,6 @@ class AppLifecycle(QObject):
         self._current_sniper.copied_local.connect(self._on_image_copied_locally)
         self._current_sniper.saved_as.connect(self._on_image_save_as)
         self._current_sniper.cancelled.connect(self._on_capture_cancelled)
-        self._current_sniper.destroyed.connect(self._on_capture_cancelled)
         self._current_sniper.start_capture()
 
     def _copy_image_to_clipboard(self, image_bytes: bytes) -> bool:
@@ -252,7 +295,7 @@ class AppLifecycle(QObject):
         self._settings_dialog.activateWindow()
         self._settings_dialog.raise_()
 
-    def _on_settings_dialog_closed(self):
+    def _on_settings_dialog_closed(self, result: int = 0):
         self._settings_dialog = None
 
     @pyqtSlot()
@@ -260,6 +303,14 @@ class AppLifecycle(QObject):
         logger.info("Settings updated. Refreshing services...")
         self.tray_manager.refresh()
         self.hotkey_manager.start(self.settings_manager.config.hotkey)
+
+    @pyqtSlot()
+    def _on_power_resume(self):
+        """Re-register the global hotkey hook after OS wakes from sleep/hibernate."""
+        logger.info("OS resume from sleep detected. Re-registering hotkey hook...")
+        from PyQt6.QtCore import QTimer
+        # Delay to let OS fully initialize input subsystems after wake
+        QTimer.singleShot(1500, lambda: self.hotkey_manager.start(self.settings_manager.config.hotkey))
 
     @pyqtSlot()
     def disconnect_discord(self):

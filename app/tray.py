@@ -132,6 +132,7 @@ class TrayManager(QObject):
         self.tray_icon.setToolTip(f"{APP_NAME} ({status_str})")
 
     def _build_menu(self) -> None:
+        old_menu = self.tray_icon.contextMenu()
         menu = QMenu()
         menu.setStyleSheet("""
             QMenu {
@@ -187,6 +188,8 @@ class TrayManager(QObject):
         menu.addAction(quit_action)
 
         self.tray_icon.setContextMenu(menu)
+        if old_menu:
+            old_menu.deleteLater()
 
     def refresh(self) -> None:
         self._update_icon()

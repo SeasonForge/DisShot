@@ -521,8 +521,8 @@ class ScreenSniperOverlay(QWidget):
             return
         self._is_finished = True
         logger.info("Screen capture cancelled by user")
-        self.close()
         self.cancelled.emit()
+        self.close()
 
     def closeEvent(self, event) -> None:
         if not self._is_finished:
