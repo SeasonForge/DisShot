@@ -78,6 +78,7 @@ class ScreenSniperOverlay(QWidget):
         self._current_color: QColor = QColor("#ED4245")
         self._toolbar: Optional[AnnotationToolbar] = None
         self._is_finished: bool = False
+        self._mouse_grabbed: bool = False
 
     def start_capture(self) -> None:
         """
@@ -124,15 +125,37 @@ class ScreenSniperOverlay(QWidget):
         self.activateWindow()
         self.raise_()
 
+    @staticmethod
+    def _clamp_to_rect(pos: QPoint, rect: QRect) -> QPoint:
+        """Clamps a point inside the inclusive bounds of rect."""
+        if rect.isEmpty():
+            return pos
+        return QPoint(
+            max(rect.left(), min(pos.x(), rect.right())),
+            max(rect.top(), min(pos.y(), rect.bottom())),
+        )
+
+    def _acquire_mouse_grab(self) -> None:
+        if not self._mouse_grabbed and self.isVisible():
+            self.grabMouse()
+            self._mouse_grabbed = True
+
+    def _release_mouse_grab(self) -> None:
+        if self._mouse_grabbed:
+            self._mouse_grabbed = False
+            self.releaseMouse()
+
     def _get_selection_rect(self) -> QRect:
-        if not self._start_pos or not self._current_pos:
+        if self._start_pos is None or self._current_pos is None:
             return QRect()
-        
-        top_left_x = min(self._start_pos.x(), self._current_pos.x())
-        top_left_y = min(self._start_pos.y(), self._current_pos.y())
-        width = abs(self._start_pos.x() - self._current_pos.x())
-        height = abs(self._start_pos.y() - self._current_pos.y())
-        return QRect(top_left_x, top_left_y, width, height)
+
+        left = min(self._start_pos.x(), self._current_pos.x())
+        top = min(self._start_pos.y(), self._current_pos.y())
+        right = max(self._start_pos.x(), self._current_pos.x())
+        bottom = max(self._start_pos.y(), self._current_pos.y())
+        rect = QRect(QPoint(left, top), QPoint(right, bottom))
+        bounds = self.rect()
+        return rect.intersected(bounds) if not bounds.isEmpty() else rect
 
     def _init_toolbar(self) -> None:
         if not self._toolbar:
@@ -325,7 +348,7 @@ class ScreenSniperOverlay(QWidget):
             painter.setPen(QColor("#E2E8F0"))
             painter.drawText(tip_rect, Qt.AlignmentFlag.AlignCenter, tip_text)
 
-            if self._current_pos:
+            if self._current_pos is not None:
                 # Guide crosshairs
                 guide_pen = QPen(QColor(255, 255, 255, 80), 1, Qt.PenStyle.DashLine)
                 painter.setPen(guide_pen)
@@ -350,16 +373,17 @@ class ScreenSniperOverlay(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.pos()
-
             # Ignore clicks on child toolbar (it handles its own events)
-            if self._toolbar and self._toolbar.isVisible() and self._toolbar.geometry().contains(pos):
+            if self._toolbar and self._toolbar.isVisible() and self._toolbar.geometry().contains(event.pos()):
                 return
+
+            pos = self._clamp_to_rect(event.pos(), self.rect())
 
             if self._state in (OverlayState.READY, OverlayState.SELECTING):
                 self._start_pos = pos
                 self._current_pos = pos
                 self._state = OverlayState.SELECTING
+                self._acquire_mouse_grab()
                 self.update()
 
             elif self._state == OverlayState.EDITING:
@@ -367,6 +391,7 @@ class ScreenSniperOverlay(QWidget):
                     # Start drawing an annotation inside selection
                     self._start_pos = pos
                     self._current_pos = pos
+                    self._acquire_mouse_grab()
 
                     if self._current_tool == "rect":
                         self._active_annotation = RectangleAnnotation(
@@ -405,27 +430,76 @@ class ScreenSniperOverlay(QWidget):
                     self._start_pos = pos
                     self._current_pos = pos
                     self._state = OverlayState.SELECTING
+                    self._acquire_mouse_grab()
                     self.update()
 
+    def _finish_selection(self) -> None:
+        """Finalizes the active drag selection and enters EDITING or READY."""
+        self._release_mouse_grab()
+        sel_rect = self._get_selection_rect()
+        if sel_rect.width() < 6 or sel_rect.height() < 6:
+            # User simply clicked without dragging -> stay in READY state (do not abort)
+            self._state = OverlayState.READY
+            self._start_pos = None
+            self._current_pos = None
+            self.update()
+            return
+
+        self._selected_rect = sel_rect
+        self._state = OverlayState.EDITING
+        self._start_pos = None
+        self._current_pos = None
+        self._init_toolbar()
+        self.update()
+
+    def _finish_annotation(self, pos: QPoint) -> None:
+        """Finalizes the active annotation clamped inside the selected region."""
+        self._release_mouse_grab()
+        if not self._active_annotation:
+            return
+
+        bounded_pos = self._clamp_to_rect(pos, self._selected_rect)
+
+        if self._current_tool == "blur":
+            blur_rect = QRect(
+                min(self._active_annotation.start.x(), bounded_pos.x()),
+                min(self._active_annotation.start.y(), bounded_pos.y()),
+                abs(self._active_annotation.start.x() - bounded_pos.x()),
+                abs(self._active_annotation.start.y() - bounded_pos.y())
+            )
+            if blur_rect.width() >= 4 and blur_rect.height() >= 4:
+                self._history.add(BlurAnnotation(rect=blur_rect, pixel_block_size=10))
+        else:
+            if isinstance(self._active_annotation, (RectangleAnnotation, ArrowAnnotation)):
+                self._active_annotation.end = bounded_pos
+            self._history.add(self._active_annotation)
+
+        self._active_annotation = None
+        self.update()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        self._current_pos = event.pos()
+        clamped_pos = self._clamp_to_rect(event.pos(), self.rect())
+        self._current_pos = clamped_pos
 
         # Update cursor when hovering over toolbar vs canvas
-        if self._toolbar and self._toolbar.isVisible() and self._toolbar.geometry().contains(self._current_pos):
+        if self._toolbar and self._toolbar.isVisible() and self._toolbar.geometry().contains(event.pos()):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
 
         if self._state == OverlayState.SELECTING:
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                # Left button was released while mouse capture was interrupted
+                self._finish_selection()
+                return
             self.update()
 
         elif self._state == OverlayState.EDITING and self._active_annotation:
-            pos = event.pos()
-            # Constrain drawing inside selected rect
-            bounded_pos = QPoint(
-                max(self._selected_rect.left(), min(pos.x(), self._selected_rect.right())),
-                max(self._selected_rect.top(), min(pos.y(), self._selected_rect.bottom())),
-            )
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._finish_annotation(clamped_pos)
+                return
+
+            bounded_pos = self._clamp_to_rect(clamped_pos, self._selected_rect)
 
             if isinstance(self._active_annotation, (RectangleAnnotation, ArrowAnnotation)):
                 self._active_annotation.end = bounded_pos
@@ -440,46 +514,27 @@ class ScreenSniperOverlay(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
 
+        pos = self._clamp_to_rect(event.pos(), self.rect())
+
         if self._state == OverlayState.SELECTING:
-            sel_rect = self._get_selection_rect()
-            if sel_rect.width() < 6 or sel_rect.height() < 6:
-                # User simply clicked without dragging -> stay in READY state (do not abort)
-                self._state = OverlayState.READY
-                self._start_pos = None
-                self._current_pos = None
-                self.update()
-                return
-
-            self._selected_rect = sel_rect
-            self._state = OverlayState.EDITING
-            self._start_pos = None
-            self._current_pos = None
-            self._init_toolbar()
-            self.update()
-
+            self._current_pos = pos
+            self._finish_selection()
         elif self._state == OverlayState.EDITING and self._active_annotation:
-            pos = event.pos()
-            bounded_pos = QPoint(
-                max(self._selected_rect.left(), min(pos.x(), self._selected_rect.right())),
-                max(self._selected_rect.top(), min(pos.y(), self._selected_rect.bottom())),
-            )
+            self._finish_annotation(pos)
+        else:
+            self._release_mouse_grab()
 
-            if self._current_tool == "blur":
-                blur_rect = QRect(
-                    min(self._active_annotation.start.x(), bounded_pos.x()),
-                    min(self._active_annotation.start.y(), bounded_pos.y()),
-                    abs(self._active_annotation.start.x() - bounded_pos.x()),
-                    abs(self._active_annotation.start.y() - bounded_pos.y())
-                )
-                if blur_rect.width() >= 4 and blur_rect.height() >= 4:
-                    self._history.add(BlurAnnotation(rect=blur_rect, pixel_block_size=10))
+    def focusOutEvent(self, event) -> None:
+        # If focus was stolen while LMB is no longer held, finalize instead of leaving a stuck drag
+        if not (QGuiApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            if self._state == OverlayState.SELECTING:
+                self._finish_selection()
+            elif self._state == OverlayState.EDITING and self._active_annotation:
+                fallback_pos = self._current_pos if self._current_pos is not None else self._selected_rect.center()
+                self._finish_annotation(fallback_pos)
             else:
-                if isinstance(self._active_annotation, (RectangleAnnotation, ArrowAnnotation)):
-                    self._active_annotation.end = bounded_pos
-                self._history.add(self._active_annotation)
-
-            self._active_annotation = None
-            self.update()
+                self._release_mouse_grab()
+        super().focusOutEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         # Double-click inside selection sends immediately
@@ -517,6 +572,7 @@ class ScreenSniperOverlay(QWidget):
             super().keyPressEvent(event)
 
     def _abort_capture(self) -> None:
+        self._release_mouse_grab()
         if self._is_finished:
             return
         self._is_finished = True
@@ -525,6 +581,7 @@ class ScreenSniperOverlay(QWidget):
         self.close()
 
     def closeEvent(self, event) -> None:
+        self._release_mouse_grab()
         if not self._is_finished:
             self._is_finished = True
             self.cancelled.emit()

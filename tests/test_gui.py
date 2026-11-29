@@ -120,6 +120,105 @@ class TestGUIComponents(unittest.TestCase):
             i18n.set_language(orig)
             dialog.close()
 
+    def test_screen_sniper_edge_clamping_and_lost_release(self):
+        from PyQt6.QtCore import QEvent, QPointF, QRect
+        from PyQt6.QtGui import QMouseEvent
+        from capture.sniper import OverlayState
+
+        overlay = ScreenSniperOverlay()
+        overlay.resize(800, 600)
+
+        def make_mouse_event(ev_type, pos: QPointF, button, buttons):
+            return QMouseEvent(
+                ev_type,
+                pos,
+                pos,
+                button,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            )
+
+        try:
+            # Drag from (0, 0) past the bottom-right edge (850, 650)
+            overlay.mousePressEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(0, 0),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(overlay._state, OverlayState.SELECTING)
+
+            overlay.mouseMoveEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(850, 650),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(overlay._current_pos.x(), 799)
+            self.assertEqual(overlay._current_pos.y(), 599)
+
+            # Simulate lost mouseReleaseEvent: move without LeftButton held
+            overlay.mouseMoveEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseMove,
+                    QPointF(850, 650),
+                    Qt.MouseButton.NoButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+            self.assertEqual(overlay._state, OverlayState.EDITING)
+            self.assertEqual(overlay._selected_rect, QRect(0, 0, 800, 600))
+
+            # Clicking right on the bottom-right edge pixel must annotate, not reset selection
+            overlay.mousePressEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(799, 599),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            self.assertEqual(overlay._state, OverlayState.EDITING)
+            self.assertIsNotNone(overlay._active_annotation)
+
+            overlay.mouseReleaseEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(750, 550),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+            self.assertEqual(overlay._state, OverlayState.EDITING)
+            self.assertIsNone(overlay._active_annotation)
+
+            # Dragging from inside into top-left corner (-50, -50) -> clamped to (0, 0)
+            overlay._state = OverlayState.READY
+            overlay.mousePressEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(500, 400),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                )
+            )
+            overlay.mouseReleaseEvent(
+                make_mouse_event(
+                    QEvent.Type.MouseButtonRelease,
+                    QPointF(-50, -50),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                )
+            )
+            self.assertEqual(overlay._state, OverlayState.EDITING)
+            self.assertEqual(overlay._selected_rect, QRect(0, 0, 501, 401))
+        finally:
+            overlay.close()
+
 
 if __name__ == "__main__":
     unittest.main()
